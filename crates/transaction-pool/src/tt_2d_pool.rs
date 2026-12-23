@@ -432,16 +432,13 @@ impl AA2dPool {
                         inserted_as_pending = true;
                     }
                     std::cmp::Ordering::Greater => {
-                        // if this was previously not pending we need to promote the transaction
+                        // A reorg can leave a later nonce pending in front of a gap, so an
+                        // already-pending descendant does not mean the rest of the run is pending.
                         let was_pending = existing_tx.set_pending(true);
                         if !was_pending {
                             newly_pending += 1;
                             newly_pending_size += existing_tx.inner.size();
                             promoted.push(existing_tx.inner.clone());
-                        } else {
-                            // already pending, so the rest of the contiguous sequence is
-                            // already pending as well
-                            break;
                         }
                     }
                 }
@@ -8722,5 +8719,76 @@ mod tests {
         assert!(first.is_some(), "should yield the expiring nonce tx");
         assert_eq!(*first.unwrap().hash(), tx_hash);
         assert!(best.next().is_none());
+    }
+
+    /// Filling a nonce gap promotes queued descendants even when a later nonce is already
+    /// pending because it was admitted against an older state nonce.
+    #[test_case::test_case(U256::ZERO)]
+    #[test_case::test_case(U256::random())]
+    fn filling_gap_promotes_queued_tail_after_stale_pending(nonce_key: U256) {
+        let mut pool = AA2dPool::default();
+        let sender = Address::random();
+        let seq_id = AASequenceId::new(sender, nonce_key);
+
+        let add = |pool: &mut AA2dPool, nonce: u64, on_chain_nonce: u64| {
+            let tx = TxBuilder::aa(sender)
+                .nonce_key(nonce_key)
+                .nonce(nonce)
+                .build();
+            let hash = *tx.hash();
+            let added = pool
+                .add_transaction(
+                    Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local)),
+                    on_chain_nonce,
+                    TempoHardfork::T1,
+                )
+                .unwrap();
+            (hash, added)
+        };
+
+        // Nonce 7 was executable when the state nonce was 7, so it is pending.
+        let (_, added7) = add(&mut pool, 7, 7);
+        assert!(added7.as_pending().is_some());
+        // A reorg drops the state nonce to 5 before maintenance demotes nonce 7.
+        // Nonce 8 is admitted against the new state nonce and stays queued.
+        let (tx8_hash, added8) = add(&mut pool, 8, 5);
+        assert!(added8.as_pending().is_none());
+        let (_, added5) = add(&mut pool, 5, 5);
+        assert!(added5.as_pending().is_some());
+
+        let lane = |pool: &AA2dPool| {
+            pool.by_id
+                .range(seq_id.range())
+                .map(|(id, tx)| (id.nonce, tx.is_pending()))
+                .collect::<Vec<_>>()
+        };
+        // Inserting the lower nonce does not demote the stale pending nonce after the gap.
+        assert_eq!(lane(&pool), [(5, true), (7, true), (8, false)]);
+        pool.assert_invariants();
+
+        let (_, filled) = add(&mut pool, 6, 5);
+        let promoted = filled
+            .as_pending()
+            .expect("gap fill is pending")
+            .promoted
+            .iter()
+            .map(|tx| *tx.hash())
+            .collect::<Vec<_>>();
+        assert_eq!(promoted, [tx8_hash]);
+        assert_eq!(lane(&pool), [(5, true), (6, true), (7, true), (8, true)]);
+        assert_eq!(pool.pending_and_queued_txn_count(), (4, 0));
+
+        let best = pool
+            .best_transactions()
+            .map(|tx| tx.nonce())
+            .collect::<Vec<_>>();
+        assert_eq!(best, [5, 6, 7, 8]);
+
+        let head = AA2dTransactionId::new(seq_id, 5);
+        assert_eq!(
+            pool.pending_run_end(&head),
+            Some(AA2dTransactionId::new(seq_id, 8))
+        );
+        pool.assert_invariants();
     }
 }
